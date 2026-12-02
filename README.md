@@ -1,6 +1,10 @@
-# SteadyDim
+<p align="center">
+  <img src="assets/icon.png" alt="SteadyDim" width="132" />
+</p>
 
-Flicker-free dimming for the OLED MacBook Pro.
+<h1 align="center">SteadyDim</h1>
+
+<p align="center"><b>Flicker-free dimming for the OLED MacBook Pro.</b></p>
 
 SteadyDim is a small macOS menu bar app that removes PWM flicker on the PROLED (tandem OLED) MacBook Pro. It keeps the panel at 100% hardware brightness, where it runs steady, and dims the picture in software instead.
 
@@ -38,6 +42,10 @@ bash build.sh
 ```
 
 `build.sh` compiles the app, signs it ad-hoc, installs it to `/Applications` and launches it. It also resets the Accessibility permission for the app so macOS re-prompts you. Grant Accessibility so SteadyDim can read the brightness keys.
+
+### Just want the app
+
+Grab the `.dmg` from the [latest release](https://github.com/pjc-dev/steadydim/releases/latest), drag SteadyDim to Applications, and open it. Because it is not notarized, the first launch is blocked: open System Settings, go to Privacy and Security, scroll down and click "Open Anyway". Then grant Accessibility when asked.
 
 ## Usage
 
