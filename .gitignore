@@ -1,0 +1,22 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Build output
+build/
+*.app
+*.dSYM/
+DerivedData/
+
+# Local-only: dev snapshots, research, test captures, experiments
+app/archive/
+clips/
+probes/
+research/
+tools/ddtool
+tools/pwmtool
+
+# Xcode
+*.xcuserstate
+xcuserdata/
