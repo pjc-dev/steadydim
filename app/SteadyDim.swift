@@ -1,4 +1,4 @@
-// SteadyDim.swift  (v11)
+// SteadyDim.swift  (v12)
 //
 // Keeps the built-in PROLED panel at maximum hardware brightness, the one setting measured as
 // free of pulsing (Notebookcheck: 240 Hz / 56% modulation below 100%, nothing at 100%), and
@@ -19,6 +19,10 @@
 // v11 reworks the panel UI: brightness is set with a circular dial (the nits read in its centre),
 // the ACTIVE badge turns green while running, and the flicker-test button is removed from the
 // panel. The test code stays in the source but is no longer opened from the UI.
+//
+// v12 adds Mesh Dimming, an optional mode for the built-in panel: instead of darkening every
+// pixel, a share of the pixels is switched fully off in a fine pattern and the rest stay driven
+// hard. See MeshOverlay below. Off by default, with its own "?" in the panel.
 //
 // Build with build.sh (same folder). It compiles this file, wraps it in
 // SteadyDim.app with an icon, signs it locally and installs it in /Applications.
@@ -95,6 +99,30 @@ func panelNits() -> Double? {
             let name = (regProp(s, "IONameMatched") as? String) ?? ""
             if name.hasPrefix("disp0"), let n = regProp(s, "IOMFBBrightnessLevel") as? NSNumber {
                 found = n.doubleValue / 65536.0
+            }
+            IOObjectRelease(s)
+        }
+        IOObjectRelease(it)
+        if let f = found { return f }
+    }
+    return nil
+}
+
+/// Read-only: the built-in panel's native size in pixels, as the display driver reports it.
+func panelPixelSize() -> (width: Int, height: Int)? {
+    for cls in ["IOMobileFramebufferShim", "IOMobileFramebuffer", "AppleCLCD2"] {
+        var it: io_iterator_t = 0
+        if IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(cls), &it) != KERN_SUCCESS { continue }
+        var found: (width: Int, height: Int)? = nil
+        while true {
+            let s = IOIteratorNext(it)
+            if s == 0 { break }
+            let name = (regProp(s, "IONameMatched") as? String) ?? ""
+            if name.hasPrefix("disp0"),
+               let w = regProp(s, "DisplayWidth") as? NSNumber,
+               let h = regProp(s, "DisplayHeight") as? NSNumber,
+               w.intValue > 0, h.intValue > 0 {
+                found = (w.intValue, h.intValue)
             }
             IOObjectRelease(s)
         }
@@ -215,6 +243,16 @@ func logLine(_ text: String) {
     }
 }
 
+/// The NSScreen that is exactly this display, with no fallback to another screen.
+func exactScreen(_ id: CGDirectDisplayID) -> NSScreen? {
+    for screen in NSScreen.screens {
+        if let n = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber, n.uint32Value == id {
+            return screen
+        }
+    }
+    return nil
+}
+
 // MARK: - Measured display response
 
 /// How the colour table turns into light on this panel, measured with tools/calibrate_clip.py.
@@ -274,17 +312,25 @@ final class DimOverlay {
     }
 
     /// Show the overlay at `opacity` (capped), or hide it when `shown` is false or opacity is ~0.
-    func set(opacity: CGFloat, shown: Bool) {
+    /// `builtinOpacity`, when given, replaces `opacity` on the built-in screen only. Mesh dimming
+    /// uses it: the mesh does most of the dimming there, so this layer only adds what is left.
+    func set(opacity: CGFloat, shown: Bool, builtinOpacity: CGFloat? = nil) {
         ensureWindows()
         let op = max(0.0, min(cap, opacity))
         let screens = NSScreen.screens
         for (i, w) in windows.enumerated() {
+            var target = op
             if i < screens.count {
                 let f = screens[i].frame
                 if w.frame != f { w.setFrame(f, display: false) }
+                if let b = builtinOpacity, gDisplay != 0,
+                   let n = screens[i].deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+                   n.uint32Value == gDisplay {
+                    target = max(0.0, min(cap, b))
+                }
             }
-            if shown && op > 0.001 {
-                if abs(w.alphaValue - op) > 0.001 { w.alphaValue = op }
+            if shown && target > 0.001 {
+                if abs(w.alphaValue - target) > 0.001 { w.alphaValue = target }
                 if !w.isVisible { w.orderFrontRegardless() }
             } else if w.isVisible {
                 w.orderOut(nil)
@@ -294,6 +340,135 @@ final class DimOverlay {
 }
 
 let gDimOverlay = DimOverlay()
+
+// MARK: - Mesh dimming
+
+/// Mesh dimming: instead of darkening every pixel, switch a share of the built-in panel's pixels
+/// fully off in a fine pattern and leave the rest untouched, so the pixels that stay lit keep
+/// being driven hard. A click-through window on the built-in screen holds a mask drawn one to one
+/// on the panel's physical pixels: opaque black where a pixel is off, clear where it is lit. The
+/// ordinary overlay still runs for whatever dimming is left between two mesh steps. The pattern
+/// moves by one pixel every minute so every pixel takes its turn. Nothing is written to a driver.
+/// Whether this lowers the flicker that reaches the eye is not measured yet; it is an experiment.
+final class MeshOverlay {
+    /// Share of the pixels left lit at each mesh step, densest first.
+    static let densities: [Double] = [0.75, 0.5, 0.25, 0.125]
+    static let rotateEvery: TimeInterval = 60.0
+
+    private var window: NSWindow?
+    private var layer = CALayer()
+    private var shownKey = ""
+    private var phase = 0
+    private var lastRotation = Date()
+    private(set) var visible = false
+
+    /// The mesh step for a wanted share of maximum white: the sparsest mesh that still lets that
+    /// much light through, so the lit pixels are dimmed as little as possible. Nil above the
+    /// densest step, where no mesh is needed.
+    static func step(for fraction: Double) -> Int? {
+        for i in stride(from: densities.count - 1, through: 0, by: -1) where densities[i] >= fraction - 1e-9 {
+            return i
+        }
+        return nil
+    }
+
+    static func isLit(_ step: Int, _ x: Int, _ y: Int, _ phase: Int) -> Bool {
+        switch step {
+        case 0:  return !(x % 2 == phase % 2 && y % 2 == (phase / 2) % 2)                          // 3 of 4
+        case 1:  return (x + y + phase) % 2 == 0                                                    // 1 of 2
+        case 2:  return x % 2 == phase % 2 && y % 2 == (phase / 2) % 2                              // 1 of 4
+        default: return y % 2 == (phase / 4) % 2 && (x + 2 * ((y / 2) % 2)) % 4 == phase % 4        // 1 of 8
+        }
+    }
+
+    /// Clear where a pixel stays lit, opaque black where it is switched off.
+    private func makeMask(step: Int, phase: Int, width: Int, height: Int) -> CGImage? {
+        let bytesPerRow = width * 4
+        var data = [UInt8](repeating: 0, count: bytesPerRow * height)
+        data.withUnsafeMutableBufferPointer { buf in
+            for y in 0..<height {
+                let row = y * bytesPerRow
+                for x in 0..<width where !MeshOverlay.isLit(step, x, y, phase) {
+                    buf[row + x * 4 + 3] = 255
+                }
+            }
+        }
+        guard let provider = CGDataProvider(data: Data(data) as CFData) else { return nil }
+        return CGImage(width: width, height: height,
+                       bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: bytesPerRow,
+                       space: CGColorSpaceCreateDeviceRGB(),
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                       provider: provider, decode: nil,
+                       shouldInterpolate: false, intent: .defaultIntent)
+    }
+
+    /// Shows the mesh for this step on `screen`. The window and the mask are only rebuilt when the
+    /// step, the pattern position or the screen size changed, so calling this often is cheap.
+    func set(step: Int, screen: NSScreen) {
+        let scale = screen.backingScaleFactor
+        let pw = Int((screen.frame.width * scale).rounded())
+        let ph = Int((screen.frame.height * scale).rounded())
+        if window == nil {
+            let w = NSWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
+            w.isReleasedWhenClosed = false
+            w.isOpaque = false
+            w.backgroundColor = .clear
+            w.hasShadow = false
+            w.ignoresMouseEvents = true
+            w.level = .screenSaver
+            w.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+            w.sharingType = .none
+            w.animationBehavior = .none
+            w.hidesOnDeactivate = false
+            layer = CALayer()
+            layer.contentsGravity = .resize
+            layer.magnificationFilter = .nearest
+            layer.minificationFilter = .nearest
+            let view = NSView(frame: NSRect(origin: .zero, size: screen.frame.size))
+            view.layer = layer
+            view.wantsLayer = true
+            w.contentView = view
+            window = w
+            shownKey = ""
+        }
+        guard let w = window else { return }
+        if w.frame != screen.frame { w.setFrame(screen.frame, display: false) }
+        let key = "\(step)/\(phase)/\(pw)x\(ph)"
+        if key != shownKey {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.contentsScale = scale
+            layer.frame = NSRect(origin: .zero, size: screen.frame.size)
+            layer.contents = makeMask(step: step, phase: phase, width: pw, height: ph)
+            CATransaction.commit()
+            shownKey = key
+        }
+        if !w.isVisible { w.orderFrontRegardless() }
+        visible = true
+    }
+
+    func hide() {
+        if let w = window, w.isVisible { w.orderOut(nil) }
+        visible = false
+    }
+
+    /// Drop the window; the next set() rebuilds it. Call when the screen layout changes.
+    func rebuild() {
+        window?.orderOut(nil)
+        window = nil
+        shownKey = ""
+        visible = false
+    }
+
+    /// Moves the pattern on by one pixel once it has sat still long enough. The next set() redraws it.
+    func rotateIfDue() {
+        guard visible, Date().timeIntervalSince(lastRotation) >= MeshOverlay.rotateEvery else { return }
+        phase = (phase + 1) % 8
+        lastRotation = Date()
+    }
+}
+
+let gMeshOverlay = MeshOverlay()
 
 /// Hands the display back to stock. gRestoreHardware is kept equal to the stock slider position
 /// that gives the same white level, so the picture does not jump. The hardware is lowered
@@ -308,6 +483,7 @@ func restoreEverything() {
     }
     CGDisplayRestoreColorSyncSettings()
     gDimOverlay.set(opacity: 0, shown: false)
+    gMeshOverlay.hide()
 }
 
 // Runs on the main run loop. Returning nil swallows the key so macOS never moves the hardware level.
@@ -395,6 +571,10 @@ final class Dimmer: ObservableObject {
     @Published var fieldGrey = false               // test field shows 50% grey instead of white
     @Published var edrCheck = false                // test shows SDR white next to an EDR peak patch, no dimming
     @Published var ditherDisabled = false          // experimental: turn off temporal dithering on the built-in panel
+    @Published var meshDimming = false             // experimental: dim the built-in panel with a pixel mesh (MeshOverlay)
+    @Published var meshUnavailable = false         // mesh is on but cannot be used right now (scaled resolution)
+    var panelPixels: (width: Int, height: Int)? = nil
+    var panelPixelsRead = false
     var hardwareChangedAt = Date.distantPast       // when the test last moved the hardware level on purpose
     var scaleOverride: Double? = nil               // calibration only: send this plain table value, bypassing the model
     var calScales: [Double] = []                   // measured table values, rising, ending in 1.0
@@ -484,6 +664,7 @@ final class Dimmer: ObservableObject {
             shadowDetail = min(1.0, max(0.0, defaults.double(forKey: "shadowDetail")))
         }
         ditherDisabled = defaults.bool(forKey: "ditherDisabled")
+        meshDimming = defaults.bool(forKey: "meshDimming")
         level = min(1.0, max(lowestStep, level))     // never start up with the display off
 
         // The overlay does the dimming, so the gamma table stays at identity. Raise the hardware
@@ -509,17 +690,20 @@ final class Dimmer: ObservableObject {
         // Wake, display wake and display rearrangement all reset the colour table.
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             gDimOverlay.rebuild()        // the overlay windows can be lost across sleep
+            gMeshOverlay.rebuild()
             self?.apply()
             if self?.ditherDisabled == true { self?.applyDither() }
         }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
             gDimOverlay.rebuild()
+            gMeshOverlay.rebuild()
             self?.apply()
             if self?.ditherDisabled == true { self?.applyDither() }
         }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
             self?.lutTarget = -1.0
             gDimOverlay.rebuild()        // screen added, removed or rearranged
+            gMeshOverlay.rebuild()
             self?.apply()
             if self?.ditherDisabled == true { self?.applyDither() }
         }
@@ -740,11 +924,55 @@ final class Dimmer: ObservableObject {
                 lut = []
                 lutTarget = -1.0
             }
-            gDimOverlay.set(opacity: CGFloat(overlayOpacity), shown: true)
+            // Mesh dimming, built-in panel only: the mesh carries most of the dimming and the
+            // ordinary overlay adds what is left between two mesh steps. Other screens are
+            // dimmed the ordinary way.
+            var meshed = false
+            let fraction = max(0.0, min(1.0, outputNits / maxNits))
+            if meshDimming, gDisplay != 0, let screen = exactScreen(gDisplay) {
+                let fits = meshFits(screen)
+                if meshUnavailable != !fits { meshUnavailable = !fits }
+                if fits, let step = MeshOverlay.step(for: fraction) {
+                    let residual = min(1.0, fraction / MeshOverlay.densities[step])
+                    gMeshOverlay.set(step: step, screen: screen)
+                    gDimOverlay.set(opacity: CGFloat(overlayOpacity), shown: true,
+                                    builtinOpacity: CGFloat(max(0.0, 1.0 - scaleForLight(residual))))
+                    meshed = true
+                }
+            }
+            if !meshed {
+                gMeshOverlay.hide()
+                gDimOverlay.set(opacity: CGFloat(overlayOpacity), shown: true)
+            }
         } else {
+            gMeshOverlay.hide()
             gDimOverlay.set(opacity: 0, shown: false)
             setGamma()
         }
+    }
+
+    /// The mesh has to land one to one on physical pixels, which only holds at the panel's native
+    /// resolution. At a scaled resolution macOS resamples the picture and the mesh would smear
+    /// into ordinary dimming, so it is skipped there. If the native size cannot be read, assume it fits.
+    func meshFits(_ screen: NSScreen) -> Bool {
+        if !panelPixelsRead {
+            panelPixels = panelPixelSize()
+            panelPixelsRead = true
+        }
+        guard let native = panelPixels else { return true }
+        let scale = screen.backingScaleFactor
+        let w = Int((screen.frame.width * scale).rounded())
+        let h = Int((screen.frame.height * scale).rounded())
+        return w == native.width && h == native.height
+    }
+
+    /// Mesh dimming on the built-in panel (see MeshOverlay). Saved across launches.
+    func setMeshDimming(_ on: Bool) {
+        meshDimming = on
+        UserDefaults.standard.set(on, forKey: "meshDimming")
+        if !on && meshUnavailable { meshUnavailable = false }
+        logLine("mesh dimming: \(on ? "on" : "off")")
+        apply()
     }
 
     func apply() {
@@ -757,6 +985,7 @@ final class Dimmer: ObservableObject {
             pinHardware()
         } else {
             gDimOverlay.set(opacity: 0, shown: false)
+            gMeshOverlay.hide()
         }
         onChange?()
     }
@@ -773,6 +1002,7 @@ final class Dimmer: ObservableObject {
             return
         }
         if steadyMode {
+            gMeshOverlay.rotateIfDue()
             refreshDimming()
             pinHardware()
         }
@@ -1270,11 +1500,14 @@ struct StatusRow: View {
 struct PanelView: View {
     @ObservedObject var model: Dimmer
     @State private var showHelp = false
+    @State private var showMeshHelp = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if showHelp {
                 helpView
+            } else if showMeshHelp {
+                meshHelpView
             } else {
                 header
                 Hairline()
@@ -1340,6 +1573,37 @@ struct PanelView: View {
                         "This is built for the PROLED XDR MacBook Pro, where the flicker lives. It also runs on any other Mac display, so if a different screen bothers you, you can use it there too, though most non-OLED panels pulse far less, or not at all.")
                     helpBlock("SAFE BY DESIGN",
                         "Nothing is written to the display hardware and nothing is permanent. Pause or quit SteadyDim, or restart the Mac, and everything returns to stock. Holding the panel at 100% while dimming the picture actually puts less total light through it than normal bright use, so there is no added wear.")
+                }
+                .padding(16)
+            }
+            .frame(maxHeight: 440)
+        }
+    }
+
+    var meshHelpView: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("MESH DIMMING").font(Theme.mono(12, .bold)).tracking(2.4).foregroundColor(Theme.fg)
+                Spacer()
+                Button(action: { showMeshHelp = false }) {
+                    Text("DONE").font(Theme.mono(10, .semibold)).foregroundColor(Theme.ok)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 16).padding(.vertical, 14)
+            Hairline()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    helpBlock("WHAT IT DOES",
+                        "Normal dimming darkens every pixel. Mesh dimming switches some pixels fully off in a fine pattern and leaves the rest at full strength. Your eye blends the pattern into a dimmer picture. At half brightness every second pixel is lit, like a checkerboard too fine to pick out from a normal distance.")
+                    helpBlock("WHY IT MIGHT HELP",
+                        "On this panel, brightly driven pixels appear to give steadier light than dimly driven ones. With the mesh, every pixel that is lit is driven hard and the dark ones give no light at all, so less of the picture sits in the dim range where the pulsing runs deepest. This comes from camera tests, not a lab measurement, so treat it as an experiment.")
+                    helpBlock("HOW IT STEPS",
+                        "The mesh has four densities: three in four pixels lit, one in two, one in four and one in eight. Between those, SteadyDim adds a little normal dimming so the brightness keys still move in even steps. Above about three quarters brightness no mesh is used.")
+                    helpBlock("WHAT IT COSTS",
+                        "Text loses some sharpness, most at the lowest levels, and you may see a fine texture up close. It works best with light themes: a dark window is made of dim pixels with or without the mesh. Switch it off for photo, video or colour work.")
+                    helpBlock("GOOD TO KNOW",
+                        "It applies to the built-in display at its default resolution. The pattern moves by one pixel every minute so all pixels share the work; wear is no more than running the screen at full brightness. Screenshots and screen sharing do not show the mesh. Nothing is written to the display hardware.")
                 }
                 .padding(16)
             }
@@ -1417,6 +1681,35 @@ struct PanelView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+
+            HStack(spacing: 8) {
+                Button(action: { model.setMeshDimming(!model.meshDimming) }) {
+                    HStack(spacing: 8) {
+                        ZStack {
+                            Rectangle().stroke(Theme.dim, lineWidth: 1).frame(width: 12, height: 12)
+                            if model.meshDimming { Rectangle().fill(Theme.fg).frame(width: 6, height: 6) }
+                        }
+                        tagText("MESH DIMMING")
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                Button(action: { showMeshHelp = true }) {
+                    Text("?").font(Theme.mono(9, .bold)).foregroundColor(Theme.dim)
+                        .frame(width: 14, height: 14)
+                        .overlay(Circle().stroke(Theme.line, lineWidth: 1))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                Spacer()
+                Text("EXPERIMENTAL").font(Theme.mono(8)).foregroundColor(Theme.dim)
+            }
+
+            if model.meshDimming && model.meshUnavailable {
+                Text("Mesh needs the built-in display at its default resolution. Using normal dimming for now.")
+                    .font(Theme.mono(9)).foregroundColor(Theme.warn)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             HStack(spacing: 10) {
                 Button(action: { model.togglePause() }) { Text(model.active ? "PAUSE" : "RESUME") }
